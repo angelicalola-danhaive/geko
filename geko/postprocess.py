@@ -287,6 +287,11 @@ def compute_information_gain(inf_data, param_names=None):
 	return Table(rows) if rows else Table(names=_empty_cols)
 
 
+def _morph_derived(galaxy_model, exclude=()):
+	"""Morphology summaries the model records as deterministic sites."""
+	return [n for n in getattr(galaxy_model.morph_model, 'derived_names', []) if n not in exclude]
+
+
 def build_results_table(ID, kin_model, summary, limits=None):
 	"""Build an astropy Table from a posterior summary dict.
 
@@ -301,8 +306,9 @@ def build_results_table(ID, kin_model, summary, limits=None):
 	specs = all_param_specs(gm.morph_model, gm.shared_kin_specs, gm.rot_model)
 	sampled_names = [s.name for s in specs if not s.fixed]
 	derived_names = [dq.name for dq in DERIVED_QUANTITIES]
-	# ellip is not in param_specs (it's derived from i inside compute_model)
-	all_names = sampled_names + ['ellip'] + derived_names
+	# ellip is not in param_specs (it's derived from i inside compute_model);
+	# morphology summaries recorded as deterministic sites come from derived_names
+	all_names = sampled_names + ['ellip'] + _morph_derived(gm, sampled_names) + derived_names
 
 	row = {'ID': ID}
 	for name in all_names:
@@ -356,7 +362,7 @@ def save_fit_results(output, inf_data, kin_model, z_spec, ID, save_runs_path,
 	specs = all_param_specs(gm.morph_model, gm.shared_kin_specs, gm.rot_model)
 	sampled_names = [s.name for s in specs if not s.fixed]
 	derived_names = [dq.name for dq in DERIVED_QUANTITIES]
-	all_names = sampled_names + ['ellip'] + derived_names
+	all_names = sampled_names + ['ellip'] + _morph_derived(gm, sampled_names) + derived_names
 
 	summary = summarize_posterior(inf_data, all_names)
 	res = build_results_table(ID, kin_model, summary, limits=limits)
@@ -466,6 +472,23 @@ def save_fit_results(output, inf_data, kin_model, z_spec, ID, save_runs_path,
 	plt.close()
 
 
+def save_model_maps(observations, results, path):
+	"""FITS with, per observation, the data, error and posterior-median model 2D
+	spectra (extensions <name>_DATA / _ERR / _MODEL) and the flux map in that frame."""
+	from astropy.io import fits as _fits
+	hdus = [_fits.PrimaryHDU()]
+	for obs in observations:
+		r = results[obs.name]
+		hdr = _fits.Header()
+		hdr['THETAROT'] = float(obs.theta_rot)
+		hdr['DISP'] = str(obs.dispersion)
+		hdus += [_fits.ImageHDU(np.asarray(obs.obs_map, dtype=float), header=hdr, name=f'{obs.name}_DATA'),
+		         _fits.ImageHDU(np.asarray(obs.obs_error, dtype=float), name=f'{obs.name}_ERR'),
+		         _fits.ImageHDU(np.asarray(r['model_map'], dtype=float), name=f'{obs.name}_MODEL'),
+		         _fits.ImageHDU(np.asarray(r['fluxes_mean'], dtype=float), name=f'{obs.name}_FLUX')]
+	_fits.HDUList(hdus).writeto(path, overwrite=True)
+
+
 # ============================================================================
 # Main postprocessing entry points
 # ============================================================================
@@ -560,8 +583,13 @@ def process_results_multi(observations, results, output, master_cat, line,
                           grism_filter='F444W', delta_wave_cutoff=0.02,
                           factor=5, wave_factor=10, model_name='Disk',
                           manual_psf_name=None, manual_grism_file=None,
-                          sigma0_floor=None):
-	"""Post-process multi-observation inference data and save all outputs."""
+                          sigma0_floor=None, kin_model_fit=None):
+	"""Post-process multi-observation inference data and save all outputs.
+
+	kin_model_fit: the fitted GrismFitter (with its morphology/rotation models and
+	priors). Without it a fresh default model is rebuilt by the preprocessing, which
+	only matches the fit for the default Sersic + arctan setup.
+	"""
 	from . import plotting
 
 	inf_data = az.InferenceData.from_netcdf(
@@ -575,7 +603,10 @@ def process_results_multi(observations, results, output, master_cat, line,
 			factor=factor, wave_factor=wave_factor, model_name=model_name,
 			manual_psf_name=manual_psf_name, manual_grism_file=manual_grism_file)
 
-	inf_data, _ = kin_model.compute_model_parametric_multi(inf_data, observations)
+	if kin_model_fit is not None:
+		kin_model = kin_model_fit
+	inf_data, model_results = kin_model.compute_model_multi(inf_data, observations)
+	save_model_maps(observations, model_results, save_runs_path + output + '/' + str(ID) + '_model_maps.fits')
 
 	index_min = grism_object_ref.index_min
 	index_max = grism_object_ref.index_max
@@ -592,7 +623,7 @@ def process_results_multi(observations, results, output, master_cat, line,
 	obs_radius = kin_model.r_eff_mean
 	ellip      = kin_model.ellip_mean
 	theta_Ha   = kin_model.PA_morph_mean / (180 / jnp.pi) + jnp.pi / 2
-	n          = kin_model.n_mean
+	n          = getattr(kin_model, 'n_mean', None)   # Sersic only
 
 	plotting.plot_disk_summary_multi(
 		observations=observations,
@@ -614,6 +645,14 @@ def process_results_multi(observations, results, output, master_cat, line,
 		galaxy_model=kin_model.galaxy_model,
 		line=line,
 	)
+
+	from .morph_models import PixelMorphology
+	if isinstance(kin_model.galaxy_model.morph_model, PixelMorphology):
+		try:
+			plotting.plot_pixel_morph(inf_data, kin_model.galaxy_model.morph_model,
+			                          save_runs_path + output + '/', ID)
+		except Exception as e:
+			print(f'  WARNING: could not make the pixel-morphology outputs: {e}')
 
 	try:
 		individual_inf_data = []

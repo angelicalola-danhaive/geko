@@ -55,7 +55,7 @@ def test_observation_transform_is_rigid_rotation(theta_rot):
 	flux = np.asarray(SersicMorphology().generate_flux_map(obs, {'i': INC}, N, 5)).reshape(N, 5, N, 5).sum((1, 3))
 	assert np.abs(flux - flux_true).max() < 5e-3 * flux_true.max()
 
-	# Kinematics as in inference_model_parametric_multi: velocity centroid
+	# Kinematics as in inference_model_multi: velocity centroid
 	# rotated with rotate_coords, PA turned by +theta_rot
 	x0, y0 = utils.rotate_coords(SKY['xc_morph'], SKY['yc_morph'], CENTER, CENTER, np.radians(theta_rot))
 	vel = np.asarray(_v_core(xx - x0, yy - y0, SKY['PA_morph'] + theta_rot, INC, VA, R_T))

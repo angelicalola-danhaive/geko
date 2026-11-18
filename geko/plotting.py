@@ -1181,6 +1181,12 @@ def plot_disk_summary_multi(observations, results, inf_data, wave_space, x0=31, 
 		_corner_base = [s.name for s in _base_specs if s.name in inf_data.posterior]
 		_corner_labels_base = [_spec_map[n].label for n in _corner_base]
 		_corner_titles_base = [_spec_map[n].title for n in _corner_base]
+		# morphology summaries recorded as deterministic sites (e.g. PixelMorphology)
+		for _n in getattr(galaxy_model.morph_model, 'derived_names', []):
+			if _n in inf_data.posterior and _n in inf_data.prior and _n not in _corner_base:
+				_corner_base.append(_n)
+				_corner_labels_base.append(_DERIVED_MORPH_LABELS.get(_n, _n))
+				_corner_titles_base.append(_DERIVED_MORPH_LABELS.get(_n, _n))
 	else:
 		_corner_base = ['PA', 'i', 'Va', 'r_t', 'sigma0', 'PA_morph', 'n', 'r_eff',
 		                'xc_morph', 'yc_morph', 'x0_vel', 'y0_vel']
@@ -1285,6 +1291,57 @@ def plot_disk_summary_multi(observations, results, inf_data, wave_space, x0=31, 
 	plt.close()
 
 	return None,None
+
+
+_DERIVED_MORPH_LABELS = {
+	'r_eff': r'$r_{\rm e}$ [px]', 'r_90': r'$r_{90}$ [px]', 'xc_morph': r'$x_0$ [px]',
+	'yc_morph': r'$y_0$ [px]', 'PA_morph': r'PA$_{\rm morph}$ [deg]',
+}
+
+
+def plot_pixel_morph(inf_data, morph_model, out_dir, ID):
+	"""Outputs of a PixelMorphology fit: FITS cube and summary figure of the intrinsic
+	map (normalised, map frame) -- posterior 16/50/84%, the log-correction delta, the
+	template and the support."""
+	from astropy.io import fits as _fits
+
+	ld = inf_data.posterior['log_delta']
+	draws = ld.stack(sample=('chain', 'draw')).transpose('sample', ...).values
+	maps = np.stack([np.asarray(morph_model.normalized_map(d)) for d in draws[::max(1, len(draws) // 500)]])
+	m16, m50, m84 = np.percentile(maps, [16, 50, 84], axis=0)
+	d50 = np.median(draws, axis=0)
+	T = np.where(morph_model.support, morph_model.template, 0.0)
+	T = T / T.sum()
+	snr = np.where(m84 > m16, m50 / np.maximum((m84 - m16) / 2, 1e-30), 0.0)
+
+	hdr = _fits.Header()
+	hdr['THETAMAP'] = (morph_model.theta_map, 'map frame rotation from north-up ref frame [deg]')
+	hdr['SIGDELTA'] = morph_model.sigma_delta
+	hdr['CORRLEN'] = morph_model.corr_len
+	hdr['FLOOR'] = morph_model.floor
+	hdul = _fits.HDUList([_fits.PrimaryHDU(header=hdr),
+	                      _fits.ImageHDU(m50, name='MAP_50'), _fits.ImageHDU(m16, name='MAP_16'),
+	                      _fits.ImageHDU(m84, name='MAP_84'), _fits.ImageHDU(d50, name='LOGDELTA_50'),
+	                      _fits.ImageHDU(T, name='TEMPLATE'),
+	                      _fits.ImageHDU(morph_model.support.astype(np.int16), name='SUPPORT')])
+	hdul.writeto(f'{out_dir}{ID}_pixel_morph.fits', overwrite=True)
+
+	fig, axes = plt.subplots(1, 5, figsize=(20, 4.4))
+	vmax = max(T.max(), m50.max())
+	panels = [(T, 'template (normalised)', 'BuPu', 0, vmax),
+	          (m50, 'intrinsic map (median)', 'BuPu', 0, vmax),
+	          (m50 - T, 'map $-$ template', 'RdBu_r', -np.abs(m50 - T).max(), np.abs(m50 - T).max()),
+	          (np.where(morph_model.support, d50, np.nan), r'median $\delta$', 'RdBu_r', -2, 2),
+	          (snr, 'map S/N', 'viridis', 0, None)]
+	for ax, (img, title, cmap, vmin, vmx) in zip(axes, panels):
+		im = ax.imshow(img, origin='lower', cmap=cmap, vmin=vmin, vmax=vmx)
+		ax.contour(morph_model.support, levels=[0.5], colors='k', linewidths=0.6)
+		ax.set_title(title, fontsize=12)
+		ax.set_xticks([]); ax.set_yticks([])
+		plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+	fig.suptitle(f'ID {ID}: pixel morphology (map frame, theta = {morph_model.theta_map:.1f} deg)')
+	plt.savefig(f'{out_dir}{ID}_pixel_morph.png', dpi=200, bbox_inches='tight')
+	plt.close(fig)
 
 
 def plot_multi_obs_comparison_cornerplot(inf_data_list, run_labels, colors, save_path, ID=None):

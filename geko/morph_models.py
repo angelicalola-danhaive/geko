@@ -5,10 +5,13 @@ Adding a new model: subclass MorphologyModel, define _DEFAULT_PARAMETERS,
 sample(), and generate_flux_map(), then add to MORPH_REGISTRY.
 """
 
-__all__ = ['MorphologyModel', 'SersicMorphology', 'MORPH_REGISTRY']
+__all__ = ['MorphologyModel', 'SersicMorphology', 'PixelMorphology', 'MORPH_REGISTRY']
 
 from abc import abstractmethod
+import numpy as np
 import jax.numpy as jnp
+import numpyro
+import numpyro.distributions as dist
 
 from .param_spec import BaseModel, ParameterSpec
 from . import utils
@@ -19,7 +22,19 @@ class MorphologyModel(BaseModel):
 
     sample() returns a dict of morph_params.
     generate_flux_map() returns the oversampled 2D flux array.
+
+    derived_names lists morphology summaries a model records as numpyro
+    deterministic sites (not sampled, no prior) instead of sampling them; they are
+    summarised in post-processing like sampled parameters.
     """
+
+    derived_names: list = []
+
+    def record_derived(self, morph_params: dict, shared_params: dict,
+                       image_shape: int, factor: int):
+        """Record derived morphology summaries once the shared kinematics are sampled.
+        No-op by default."""
+        return None
 
     @abstractmethod
     def sample(self) -> dict:
@@ -143,6 +158,155 @@ class SersicMorphology(MorphologyModel):
                                   (90.0 - PA_morph) * jnp.pi / 180.0)
 
 
+class PixelMorphology(MorphologyModel):
+    """Non-parametric morphology: the intrinsic line map, pixel by pixel.
+
+        F = A * w / sum(w),   w = max(T, floor * max T) * exp(delta) * S
+
+    T is a template image (e.g. the direct image in the filter containing the line),
+    S a support mask (flux is exactly zero outside it) and delta a smooth
+    log-correction, sampled non-centred as delta = sigma_delta * K @ z with
+    z ~ N(0, 1) on the support pixels and K a Gaussian smoothing matrix of width
+    corr_len (utils.gaussian_kernel_matrix): a GP prior with Var(delta) = sigma_delta^2
+    and correlation exp(-d^2 / 4 corr_len^2).
+
+    The map lives on the native grid (geko's grism pixels) in a frame rotated by
+    theta_map (deg) from the reference/sky frame, with the same convention as
+    adjust_for_observation (frame = rotate_coords(sky, theta)). Choosing theta_map
+    equal to the observations' theta_rot means no rotation is needed in sampling.
+
+    Each observation gets the map rotated by theta_obs - theta_map and upsampled to
+    the model subgrid with bilinear interpolation (utils.rotate_upsample_flux_map).
+    With free pixel values this reproduces any source with sigma >= 1 native px
+    exactly after the PSF; unresolved clumps leave ~3% of the peak.
+
+    Derived summaries (numpyro deterministic sites, reference frame):
+    xc_morph, yc_morph (flux-weighted centroid), PA_morph (major axis from second
+    moments, geko PA convention), r_eff and r_90 (semi-major axes of the elliptical
+    apertures enclosing 50% / 90% of the flux, centred on the kinematic centre with
+    the kinematic PA and the axis ratio q(i, q0=0.2) of the Sersic model, so r_eff
+    is defined as the Sersic r_eff).
+    """
+
+    derived_names = ['r_eff', 'r_90', 'xc_morph', 'yc_morph', 'PA_morph']
+
+    _DEFAULT_PARAMETERS = [
+        ParameterSpec('amplitude', r'$A$', r'$A$', 'TruncatedNormal'),
+    ]
+
+    def __init__(self, template, support=None, floor=0.02, sigma_delta=1.0, corr_len=1.0,
+                 theta_map=0.0):
+        super().__init__()
+        T = np.asarray(template, dtype=float)
+        if T.ndim != 2 or T.shape[0] != T.shape[1]:
+            raise ValueError(f"template must be a square 2D array, got shape {T.shape}")
+        S = np.ones_like(T, dtype=bool) if support is None else np.asarray(support, dtype=bool)
+        if S.shape != T.shape or not S.any():
+            raise ValueError("support must have the template's shape and contain pixels")
+
+        peak = T[S].max()
+        if not peak > 0:
+            raise ValueError("template has no positive flux inside the support")
+        T_used = np.where(S, np.maximum(T, floor * peak), 0.0)
+
+        self.n = T.shape[0]
+        self.template = T
+        self.support = S
+        self.floor = floor
+        self.sigma_delta = float(sigma_delta)
+        self.corr_len = float(corr_len)
+        self.theta_map = float(theta_map)
+
+        rows, cols = np.nonzero(S)
+        self._rows, self._cols = rows, cols
+        self.n_free = len(rows)
+        self._K = jnp.asarray(utils.gaussian_kernel_matrix(cols, rows, self.corr_len))
+        self._log_T = jnp.asarray(np.log(np.where(S, T_used, 1.0)))
+        self._S = jnp.asarray(S, dtype=float)
+
+    # --- sampling --------------------------------------------------------------
+    def _sample_map(self, params):
+        z = numpyro.sample('pix_z', dist.Normal(0.0, 1.0).expand([self.n_free]))
+        delta = self.sigma_delta * (self._K @ z)
+        log_delta = jnp.zeros((self.n, self.n)).at[self._rows, self._cols].set(delta)
+        params['log_delta'] = numpyro.deterministic('log_delta', log_delta)
+        return params
+
+    def sample(self) -> dict:
+        return self._sample_map(self._sample())
+
+    def sample_without_amplitude(self) -> dict:
+        from .param_spec import sample_specs
+        specs = [s for s in self.parameters if s.name != 'amplitude']
+        return self._sample_map(sample_specs(specs))
+
+    # --- map ------------------------------------------------------------------
+    def normalized_map(self, log_delta):
+        """Map-frame native flux map normalised to unit total flux."""
+        w = jnp.exp(self._log_T + log_delta) * self._S
+        return w / jnp.sum(w)
+
+    def adjust_for_observation(self, morph_params: dict, theta_rot_deg: float,
+                               center: float) -> dict:
+        """The map is rotated in generate_flux_map; only record the observation angle."""
+        obs_params = dict(morph_params)
+        obs_params['theta_obs'] = theta_rot_deg
+        return obs_params
+
+    def generate_flux_map(self, morph_params: dict, shared_params: dict,
+                          image_shape: int, factor: int) -> jnp.ndarray:
+        """Flux per model subpixel in the frame theta_obs (deg; the reference/sky
+        frame when absent), with total flux morph_params['amplitude']."""
+        if image_shape != self.n:
+            raise ValueError(f"image_shape {image_shape} != template size {self.n}")
+        F = morph_params['amplitude'] * self.normalized_map(morph_params['log_delta'])
+        theta_rel = float(morph_params.get('theta_obs', 0.0)) - self.theta_map
+        return utils.rotate_upsample_flux_map(F, np.radians(theta_rel), factor)
+
+    # --- derived summaries ----------------------------------------------------
+    def derived_summaries(self, log_delta, PA, i, x0_vel, y0_vel, factor):
+        """Morphology summaries in the reference frame (see class docstring)."""
+        n = self.n
+        c = (n - 1) / 2.0
+        th = jnp.radians(self.theta_map)
+        F = self.normalized_map(log_delta)
+
+        idx = jnp.arange(n, dtype=float)
+        Xn, Yn = jnp.meshgrid(idx, idx)
+        xc_m = jnp.sum(F * Xn)
+        yc_m = jnp.sum(F * Yn)
+        dx, dy = Xn - xc_m, Yn - yc_m
+        Ixx, Iyy, Ixy = jnp.sum(F * dx**2), jnp.sum(F * dy**2), jnp.sum(F * dx * dy)
+        phi = 0.5 * jnp.degrees(jnp.arctan2(2 * Ixy, Ixx - Iyy))   # major axis from +x, CCW
+        PA_map = 90.0 - phi                                          # geko PA (as sersic_image)
+
+        xc_ref, yc_ref = utils.rotate_coords(xc_m, yc_m, c, c, -th)
+        PA_ref = jnp.mod(PA_map - self.theta_map, 180.0)
+
+        # disk-plane radii on the subpixel grid of the map frame
+        F_high = utils.rotate_upsample_flux_map(F, 0.0, factor)
+        x0_m, y0_m = utils.rotate_coords(x0_vel, y0_vel, c, c, th)
+        Xs = utils.subpixel_grid(n, factor, x0_m)
+        Ys = utils.subpixel_grid(n, factor, y0_m)
+        X, Y = jnp.meshgrid(Xs, Ys)
+        # same apertures as the Sersic r_eff: axis ratio of an inclined disk with
+        # intrinsic thickness q0 = 0.2 (SersicMorphology.generate_flux_map)
+        r = utils.elliptical_radius(X, Y, PA + self.theta_map, utils.compute_axis_ratio(inc=i, q0=0.2))
+        r_eff = utils.half_light_radius(F_high, r, 0.5)
+        r_90 = utils.half_light_radius(F_high, r, 0.9)
+        return {'r_eff': r_eff, 'r_90': r_90, 'xc_morph': xc_ref, 'yc_morph': yc_ref,
+                'PA_morph': PA_ref}
+
+    def record_derived(self, morph_params, shared_params, image_shape, factor):
+        vals = self.derived_summaries(morph_params['log_delta'], shared_params['PA'],
+                                      shared_params['i'], shared_params['x0_vel'],
+                                      shared_params['y0_vel'], factor)
+        for name in self.derived_names:
+            numpyro.deterministic(name, vals[name])
+        return vals
+
+
 MORPH_REGISTRY = {
     'Sersic': SersicMorphology,
+    'Pixel': PixelMorphology,
 }

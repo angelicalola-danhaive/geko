@@ -6,7 +6,8 @@ Eventually should also add here scripts to automatically create folders for sour
     Written by A L Danhaive: ald66@cam.ac.uk
 """
 
-__all__ = ['run_full_preprocessing', 'prep_grism', 'read_grism_reference_radec']
+__all__ = ['run_full_preprocessing', 'prep_grism', 'read_grism_reference_radec',
+           'reference_grid_wcs', 'image_template_on_grid', 'template_support']
 
 #imports
 from . import  utils
@@ -213,6 +214,93 @@ def read_grism_reference_radec(grism_spectrum_path):
     """
     with fits.open(grism_spectrum_path) as hdul:
         return float(hdul[0].header['RA0']), float(hdul[0].header['DEC0'])
+
+
+def reference_grid_wcs(ref_ra, ref_dec, shape, theta_deg=0.0,
+                       pixel_scale_arcsec=wcs_utils.GRISM_PIXEL_SCALE_ARCSEC):
+    """WCS of geko's model grid rotated by theta_deg from the reference frame.
+
+    The reference frame is north-up/east-left (+x = West, +y = North) at the grism
+    pixel scale, with its central pixel ((shape-1)/2) at (ref_ra, ref_dec) -- the
+    frame of the PySersic priors (see wcs_utils). A frame rotated by theta is
+    related to it by utils.rotate_coords(theta) (clockwise), as in
+    adjust_for_observation: frame pixel (x, y) sits at reference pixel
+    rotate_coords(x, y, c, c, -theta).
+    """
+    s = pixel_scale_arcsec / 3600.0
+    t = np.radians(theta_deg)
+    w = wcs.WCS(naxis=2)
+    w.wcs.ctype = ['RA---TAN', 'DEC--TAN']
+    w.wcs.crval = [ref_ra, ref_dec]
+    w.wcs.crpix = [(shape - 1) / 2 + 1, (shape - 1) / 2 + 1]
+    # reference offsets (dxr, dyr) = M(-theta) (dx, dy), M(t) = [[cos, sin], [-sin, cos]];
+    # intermediate world: xi = -s * dxr (RA axis grows to the East), eta = s * dyr
+    w.wcs.cd = np.array([[-s * np.cos(t), s * np.sin(t)],
+                         [s * np.sin(t), s * np.cos(t)]])
+    return w
+
+
+def image_template_on_grid(image_path, ref_ra, ref_dec, shape, theta_deg=0.0,
+                           smooth_sigma_px=0.0, ext='SCI'):
+    """Resample a direct image onto geko's (optionally rotated) model grid, as a
+    template for PixelMorphology.
+
+    Parameters
+    ----------
+    image_path : str
+        FITS image with a celestial WCS (extension `ext`), large enough to cover
+        the model grid.
+    ref_ra, ref_dec : float
+        Reference position (grism RA0/DEC0), degrees.
+    shape : int
+        Model grid size (native grism pixels).
+    theta_deg : float
+        Rotation of the grid from the north-up reference frame (see reference_grid_wcs).
+    smooth_sigma_px : float
+        Gaussian smoothing (image pixels) applied before resampling, to tame noise
+        before the template is clipped at its floor.
+
+    Returns
+    -------
+    (shape, shape) array: flux per model pixel (flux conserving; input units).
+    """
+    from reproject import reproject_adaptive
+    from scipy.ndimage import gaussian_filter
+
+    with fits.open(image_path) as hdul:
+        hdu = hdul[ext] if ext in hdul else hdul[0]
+        data = np.asarray(hdu.data, dtype=float)
+        img_wcs = wcs.WCS(hdu.header)
+    data = np.where(np.isfinite(data), data, 0.0)
+
+    if smooth_sigma_px > 0:
+        data = gaussian_filter(data, smooth_sigma_px)
+
+    target = reference_grid_wcs(ref_ra, ref_dec, shape, theta_deg)
+    out, footprint = reproject_adaptive((data, img_wcs), target, shape_out=(shape, shape),
+                                        conserve_flux=True)
+    if np.any(footprint == 0):
+        print(f"WARNING: image {image_path} does not cover the full model grid "
+              f"({np.sum(footprint == 0)} empty pixels set to 0)")
+    return np.where(np.isfinite(out), out, 0.0)
+
+
+def template_support(template, nsigma=2.0, smooth_sigma=1.0, dilate=2, edge=3):
+    """Support mask for PixelMorphology: the template smoothed by `smooth_sigma`
+    (pixels) above nsigma times its noise (sigma-clipped scatter of the pixels
+    within `edge` of the border, after the same smoothing), dilated by `dilate`
+    pixels. Every connected region above the threshold is kept."""
+    from scipy.ndimage import gaussian_filter, binary_dilation
+    from astropy.stats import sigma_clipped_stats
+
+    sm = gaussian_filter(np.asarray(template, float), smooth_sigma) if smooth_sigma > 0 else np.asarray(template, float)
+    border = np.ones_like(sm, dtype=bool)
+    border[edge:-edge, edge:-edge] = False
+    _, med, std = sigma_clipped_stats(sm[border])
+    mask = sm > med + nsigma * std
+    if dilate > 0:
+        mask = binary_dilation(mask, structure=disk(1), iterations=dilate)
+    return mask
 
 
 def define_mock_params():

@@ -287,7 +287,7 @@ class Fit_Numpyro():
 
         # Create inference model that captures observations and masks
         def inference_model():
-            return self.kin_model.inference_model_parametric_multi(observations, masks)
+            return self.kin_model.inference_model_multi(observations, masks)
 
         # Setup NUTS kernel
         self.nuts_kernel = NUTS(
@@ -550,6 +550,38 @@ def _resolve_pysersic_wcs(field, pysersic_available, pysersic_cutout_dir, source
     return cutout_wcs, ref_ra, ref_dec
 
 
+def _build_morph_model(cfg, source_id, observations_config, grism_dir, shape):
+    """Morphology model from the config. For 'Pixel', the template is the direct
+    image cfg.pixel_morph['template_path'] (may contain {ID}) resampled onto the
+    model grid in the frame of the first observation (theta_map = its theta_rot,
+    unless pixel_morph['theta_map'] is given), centred on that grism's RA0/DEC0."""
+    from .morph_models import MORPH_REGISTRY, PixelMorphology
+    if cfg.morphology_model != 'Pixel':
+        return MORPH_REGISTRY[cfg.morphology_model]()
+    if observations_config is None:
+        raise NotImplementedError("morphology_model='Pixel' is only supported in run_geko_fit_multi")
+
+    pm = dict(cfg.pixel_morph or {})
+    if 'template_path' not in pm:
+        raise ValueError("morphology_model='Pixel' needs config.pixel_morph['template_path']")
+    ref_ra, ref_dec = pre.read_grism_reference_radec(grism_dir + observations_config[0]['grism_file'])
+    theta_map = float(pm.get('theta_map', observations_config[0]['theta_rot']))
+    template = pre.image_template_on_grid(
+        pm['template_path'].format(ID=source_id), ref_ra, ref_dec, shape, theta_map,
+        smooth_sigma_px=float(pm.get('smooth_sigma_px', 0.0)))
+    support = pre.template_support(template, nsigma=float(pm.get('support_nsigma', 2.0)),
+                                   dilate=int(pm.get('support_dilate', 2)))
+    model = PixelMorphology(template, support,
+                            floor=float(pm.get('floor', 0.02)),
+                            sigma_delta=float(pm.get('sigma_delta', 1.0)),
+                            corr_len=float(pm.get('corr_len', 1.0)),
+                            theta_map=theta_map)
+    print(f"PixelMorphology: template {pm['template_path'].format(ID=source_id)}, theta_map={theta_map:.3f} deg, "
+          f"{model.n_free} free pixels, floor={model.floor}, sigma_delta={model.sigma_delta}, "
+          f"corr_len={model.corr_len}")
+    return model
+
+
 def run_geko_fit(output, master_cat, line, parametric, save_runs_path, num_chains, num_warmup, num_samples,
                  source_id, field, grism_filter='F444W', delta_wave_cutoff=0.02, factor=5, wave_factor=9,
                  model_name='Disk', config=None, flux_scaling=None,
@@ -705,7 +737,7 @@ def run_geko_fit(output, master_cat, line, parametric, save_runs_path, num_chain
         cfg = config if config is not None else FitConfiguration()
 
         # Set morphology model
-        kin_model.galaxy_model.morph_model = MORPH_REGISTRY[cfg.morphology_model]()
+        kin_model.galaxy_model.morph_model = _build_morph_model(cfg, source_id, None, None, None)
 
         # Build rotation model from config (raises NotImplementedError for unknown components)
         kin_model.galaxy_model.rot_model = cfg.build_rot_model(z_spec)
@@ -930,7 +962,8 @@ def run_geko_fit_multi(observations_config, output, master_cat, line, parametric
         cfg = config if config is not None else FitConfiguration()
 
         # Set morphology model
-        kin_model.galaxy_model.morph_model = MORPH_REGISTRY[cfg.morphology_model]()
+        kin_model.galaxy_model.morph_model = _build_morph_model(
+            cfg, source_id, observations_config, save_runs_path + output + '/', obs_map_ref.shape[0])
 
         # Build rotation model from config (raises NotImplementedError for unknown components)
         kin_model.galaxy_model.rot_model = cfg.build_rot_model(z_spec)
@@ -1025,7 +1058,7 @@ def run_geko_fit_multi(observations_config, output, master_cat, line, parametric
 
     # Generate prior predictive samples
     rng_key = random.PRNGKey(4)
-    inference_model = run_fit.kin_model.inference_model_parametric_multi
+    inference_model = run_fit.kin_model.inference_model_multi
     num_samples_prior = np.max([1000, num_samples])
     prior_predictive = Predictive(inference_model, num_samples=num_samples_prior)
 
@@ -1060,14 +1093,15 @@ def run_geko_fit_multi(observations_config, output, master_cat, line, parametric
 
     # Compute model results for each observation
     print("\nComputing model results for each observation...")
-    inf_data, results = kin_model.compute_model_parametric_multi(inf_data, observations)
+    inf_data, results = kin_model.compute_model_multi(inf_data, observations)
 
     # Process results: compute v_re, v/sigma, save fits, and generate plots
     print("\nPost-processing results...")
     summary, kin_model, inf_data = post.process_results_multi(
         observations, results, output, master_cat, line, parametric, source_id, save_runs_path,
         field, grism_filter, delta_wave_cutoff, factor, wave_factor, model_name,
-        manual_psf_name=observations_config[0].get('psf_name', manual_psf_name), manual_grism_file=observations_config[0]['grism_file'])
+        manual_psf_name=observations_config[0].get('psf_name', manual_psf_name), manual_grism_file=observations_config[0]['grism_file'],
+        kin_model_fit=kin_model)
 
     print("\nMulti-observation fitting complete!")
     for name, stats in summary.items():
@@ -1166,12 +1200,13 @@ def postprocess_geko_fit_multi(observations_config, output, master_cat, line, pa
 
     cfg = config if config is not None else FitConfiguration()
 
-    kin_model.galaxy_model.morph_model = MORPH_REGISTRY[cfg.morphology_model]()
+    kin_model.galaxy_model.morph_model = _build_morph_model(
+        cfg, source_id, observations_config, save_runs_path + output + '/', obs_map_ref.shape[0])
     kin_model.galaxy_model.rot_model = cfg.build_rot_model(z_spec)
 
     # theta_rot=0.0 here for the same reason as in run_geko_fit_multi: the shared
     # prior stays in the true sky/PySersic frame, and each observation's own
-    # adjust_for_observation() call (inside compute_model_parametric_multi below)
+    # adjust_for_observation() call (inside compute_model_multi below)
     # does the one correct rotation into that observation's frame.
     if pysersic_available:
         grism_spectrum_path = save_runs_path + output + '/' + first_obs_file
@@ -1237,13 +1272,14 @@ def postprocess_geko_fit_multi(observations_config, output, master_cat, line, pa
     inf_data = az.InferenceData.from_netcdf(output_file)
 
     print("\nComputing model results for each observation...")
-    inf_data, results = kin_model.compute_model_parametric_multi(inf_data, observations)
+    inf_data, results = kin_model.compute_model_multi(inf_data, observations)
 
     print("\nPost-processing results...")
     summary, kin_model, inf_data = post.process_results_multi(
         observations, results, output, master_cat, line, parametric, source_id, save_runs_path,
         field, grism_filter, delta_wave_cutoff, factor, wave_factor, model_name,
-        manual_psf_name=observations_config[0].get('psf_name', manual_psf_name), manual_grism_file=observations_config[0]['grism_file'])
+        manual_psf_name=observations_config[0].get('psf_name', manual_psf_name), manual_grism_file=observations_config[0]['grism_file'],
+        kin_model_fit=kin_model)
 
     print("\nPost-processing complete!")
     for name, stats in summary.items():

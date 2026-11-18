@@ -477,7 +477,7 @@ class GalaxyModel:
 		)
 		return jnp.where(r_safe != 0, v_circ * (y_rot / r_safe), 0.0)
 
-	def compute_posterior_means_parametric(self, inference_data):
+	def compute_posterior_means(self, inference_data):
 		"""
 			Retreive the best sample from the MCMC chains for the main disk variables
 		"""
@@ -523,15 +523,15 @@ class GalaxyModel:
 				setattr(self, f'{name}_16', q16)
 				setattr(self, f'{name}_84', q84)
 
-	def compute_parametrix_flux_posterior(self, inference_data):
-		# Dynamic morphology posterior — works for any MorphologyModel.
+	def compute_flux_posterior(self, inference_data):
+		# Dynamic morphology posterior — works for any MorphologyModel: its sampled
+		# specs plus the summaries it records as deterministic sites (derived_names).
 		# amplitude absent in multi-obs fits (per-obs amplitude sampled instead).
 		self.morph_means = {}
 		self.morph_quantiles = {}
-		for spec in self.morph_model.parameters:
-			if spec.fixed:
-				continue
-			name = spec.name
+		_names = [s.name for s in self.morph_model.parameters if not s.fixed]
+		_names += [n for n in self.morph_model.derived_names if n not in _names]
+		for name in _names:
 			if name not in inference_data.posterior:
 				self.morph_means[name] = None
 				self.morph_quantiles[name] = {'16': None, '84': None}
@@ -569,13 +569,24 @@ class GalaxyModel:
 		self.ellip_16 = jnp.array(inference_data.posterior['ellip'].quantile(0.16, dim=["chain", "draw"]))
 		self.ellip_84 = jnp.array(inference_data.posterior['ellip'].quantile(0.84, dim=["chain", "draw"]))
 
-		# Flux rendering — Sersic-specific; skipped when amplitude is None (multi-obs fit)
+		# Pixel morphology: posterior-median log-correction map (used to render the
+		# posterior-median flux map through generate_flux_map)
+		if 'log_delta' in inference_data.posterior:
+			_ld = inference_data.posterior['log_delta']
+			self.morph_means['log_delta'] = jnp.array(_ld.median(dim=["chain", "draw"]).values)
+			self.morph_quantiles['log_delta'] = {
+				'16': jnp.array(_ld.quantile(0.16, dim=["chain", "draw"]).values),
+				'84': jnp.array(_ld.quantile(0.84, dim=["chain", "draw"]).values)}
+
+		# Flux rendering through the morphology model (sky frame); skipped when
+		# amplitude is None (multi-obs fit: per-obs amplitudes)
 		factor = self.factor
 		image_shape = self.direct_shape[0]
 
 		if self.morph_means.get('amplitude') is not None:
-			self.fluxes_mean_high = utils.sersic_image(image_shape, factor, self.amplitude_mean, self.r_eff_mean, self.n_mean,
-			                                           self.xc_morph_mean, self.yc_morph_mean, self.ellip_mean, (90 - self.PA_morph_mean)*jnp.pi/180)
+			self.fluxes_mean_high = self.morph_model.generate_flux_map(
+				{k: v for k, v in self.morph_means.items() if v is not None},
+				{'i': self.i_mean}, image_shape, factor)
 			self.fluxes_mean = utils.resample(self.fluxes_mean_high, factor, factor)
 		else:
 			self.fluxes_mean_high = None
@@ -642,7 +653,7 @@ class GrismFitter(KinModels):
 
 		This method wraps the multi-observation framework for single observations.
 		It creates a GrismObservation with theta_rot=0 (assumes priors are already
-		in the grism observation frame) and calls inference_model_parametric_multi().
+		in the grism observation frame) and calls inference_model_multi().
 
 		Parameters
 		----------
@@ -670,9 +681,9 @@ class GrismFitter(KinModels):
 
 		# Call multi-observation method with single observation
 		masks = [mask] if mask is not None else None
-		return self.inference_model_parametric_multi([obs], masks=masks)
+		return self.inference_model_multi([obs], masks=masks)
 
-	def inference_model_parametric_multi(self, observations, masks=None):
+	def inference_model_multi(self, observations, masks=None):
 		"""
 		Joint inference model for multiple grism observations.
 
@@ -720,6 +731,13 @@ class GrismFitter(KinModels):
 		# amplitude and v0 are NOT shared — each observation gets its own
 		morph_params = self.galaxy_model.sample_morphology_params(include_amplitude=False)
 		shared_params = self.galaxy_model._sample_shared_kinematics(morph_params, include_v0=False)
+		# derived morphology summaries (deterministic sites; none for Sersic). They go
+		# into the rotation-curve context so that e.g. the r_t <= r_eff bound uses the
+		# current map's r_eff, as it uses the sampled Sersic r_eff.
+		derived = self.galaxy_model.morph_model.record_derived(
+			morph_params, shared_params, self.im_shape[0], self.galaxy_model.factor)
+		if derived:
+			morph_params = {**morph_params, **derived}
 		rot_params = self.galaxy_model.sample_rot_params(morph_params)
 
 		i          = shared_params['i']
@@ -857,7 +875,7 @@ class GrismFitter(KinModels):
 
 		"""
 
-		self.galaxy_model.compute_posterior_means_parametric(inference_data)
+		self.galaxy_model.compute_posterior_means(inference_data)
 		gm = self.galaxy_model
 		self.PA_mean           = gm.PA_mean
 		self.sigma0_mean_model = gm.sigma0_mean_model
@@ -881,7 +899,7 @@ class GrismFitter(KinModels):
 			setattr(self, f'{_name}_16',   gm.rot_quantiles[_name]['16'])
 			setattr(self, f'{_name}_84',   gm.rot_quantiles[_name]['84'])
 
-		inference_data = self.galaxy_model.compute_parametrix_flux_posterior(inference_data)
+		inference_data = self.galaxy_model.compute_flux_posterior(inference_data)
 		gm = self.galaxy_model
 		self.fluxes_mean      = gm.fluxes_mean
 		self.fluxes_mean_high = gm.fluxes_mean_high
@@ -959,7 +977,7 @@ class GrismFitter(KinModels):
 		self.model_dispersions_low = jnp.where(np.isnan(vel_mask), np.nan, self.model_dispersions_low)
 		return inference_data, self.model_map, self.model_flux, self.fluxes_mean, self.model_velocities, self.model_dispersions
 
-	def compute_model_parametric_multi(self, inference_data, observations):
+	def compute_model_multi(self, inference_data, observations):
 		"""
 		Post-process MCMC samples for multiple observations.
 
@@ -993,7 +1011,7 @@ class GrismFitter(KinModels):
 			observations = [observations]
 
 		# Compute posterior statistics (shared across all observations)
-		self.galaxy_model.compute_posterior_means_parametric(inference_data)
+		self.galaxy_model.compute_posterior_means(inference_data)
 		gm = self.galaxy_model
 		self.PA_mean           = gm.PA_mean
 		self.sigma0_mean_model = gm.sigma0_mean_model
@@ -1038,7 +1056,7 @@ class GrismFitter(KinModels):
 				}
 
 		# Compute morphology posterior
-		inference_data = self.galaxy_model.compute_parametrix_flux_posterior(inference_data)
+		inference_data = self.galaxy_model.compute_flux_posterior(inference_data)
 		gm = self.galaxy_model
 		self.fluxes_mean      = gm.fluxes_mean
 		self.fluxes_mean_high = gm.fluxes_mean_high
@@ -1138,7 +1156,7 @@ class GrismFitter(KinModels):
 
 			# Downsample flux map for this observation
 			fluxes_mean = utils.resample(model_flux, self.galaxy_model.factor, self.galaxy_model.factor)
-			# # Apply masking to flux map (mask out low-flux regions, similar to compute_parametrix_flux_posterior)
+			# # Apply masking to flux map (mask out low-flux regions, similar to compute_flux_posterior)
 			# fluxes_mean_masked = jnp.where(fluxes_mean > 0.01 * fluxes_mean.max(), fluxes_mean, 0.0)
 			# # Mask velocity and dispersion maps where flux is zero
 			# model_velocities_low = np.where(fluxes_mean_masked == 0, np.nan, model_velocities_low)
