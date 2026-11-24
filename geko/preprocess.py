@@ -59,6 +59,13 @@ try:
 except TypeError:
 	c_m = 299792458.0*1e-9  # Speed of light in m/s * 1e-9
 
+# Continuum subtraction applied by prep_grism. Module-level so a run script can switch it
+# (geko.preprocess.CONTINUUM_METHOD = ...) before preprocessing:
+#   'median' -- running median along wavelength (box +-25 px, central +-9 px excluded); default
+#   'none'   -- no subtraction (e.g. mocks without continuum, to test the subtraction itself)
+CONTINUUM_METHOD = 'median'
+
+
 def contiuum_subtraction(grism_spectrum_data, min, max):
     '''
         Subtract the continuum from the EL map
@@ -66,6 +73,12 @@ def contiuum_subtraction(grism_spectrum_data, min, max):
     grism_spectrum_data = grism_spectrum_data[:,min:max] #NOT cont sub
 
     grism_spectrum_data = jnp.where(jnp.isnan(grism_spectrum_data), 0.0, jnp.array(grism_spectrum_data))
+
+    if CONTINUUM_METHOD == 'none':
+        print("Continuum subtraction skipped (CONTINUUM_METHOD = 'none')")
+        return grism_spectrum_data
+    if CONTINUUM_METHOD != 'median':
+        raise ValueError(f"unknown CONTINUUM_METHOD {CONTINUUM_METHOD!r} (use 'median' or 'none')")
     
     # plt.imshow(grism_spectrum_data, origin='lower')
     # plt.title('EL map before continuum subtraction')
