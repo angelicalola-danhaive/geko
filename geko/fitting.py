@@ -550,7 +550,7 @@ def _resolve_pysersic_wcs(field, pysersic_available, pysersic_cutout_dir, source
     return cutout_wcs, ref_ra, ref_dec
 
 
-def _build_morph_model(cfg, source_id, observations_config, grism_dir, shape):
+def _build_morph_model(cfg, source_id, observations_config, grism_dir, shape, psf=None, factor=5):
     """Morphology model from the config. For 'Pixel', the template is the direct
     image cfg.pixel_morph['template_path'] (may contain {ID}) resampled onto the
     model grid in the frame of the first observation (theta_map = its theta_rot,
@@ -571,14 +571,19 @@ def _build_morph_model(cfg, source_id, observations_config, grism_dir, shape):
         smooth_sigma_px=float(pm.get('smooth_sigma_px', 0.0)))
     support = pre.template_support(template, nsigma=float(pm.get('support_nsigma', 2.0)),
                                    dilate=int(pm.get('support_dilate', 2)))
+    if psf is not None:
+        k = psf.shape[0] // factor * factor
+        o = (psf.shape[0] - k) // 2
+        psf = np.asarray(psf)[o:o + k, o:o + k].reshape(k // factor, factor, k // factor, factor).sum((1, 3))
     model = PixelMorphology(template, support,
                             floor=float(pm.get('floor', 0.02)),
                             sigma_delta=float(pm.get('sigma_delta', 1.0)),
                             corr_len=float(pm.get('corr_len', 1.0)),
-                            theta_map=theta_map)
+                            theta_map=theta_map,
+                            psf=psf)
     print(f"PixelMorphology: template {pm['template_path'].format(ID=source_id)}, theta_map={theta_map:.3f} deg, "
           f"{model.n_free} free pixels, floor={model.floor}, sigma_delta={model.sigma_delta}, "
-          f"corr_len={model.corr_len}")
+          f"corr_len={model.corr_len}, gamma_psf={model.gamma_psf:.2f}")
     return model
 
 
@@ -963,7 +968,8 @@ def run_geko_fit_multi(observations_config, output, master_cat, line, parametric
 
         # Set morphology model
         kin_model.galaxy_model.morph_model = _build_morph_model(
-            cfg, source_id, observations_config, save_runs_path + output + '/', obs_map_ref.shape[0])
+            cfg, source_id, observations_config, save_runs_path + output + '/', obs_map_ref.shape[0],
+            psf=grism_object_ref.oversampled_PSF, factor=factor)
 
         # Build rotation model from config (raises NotImplementedError for unknown components)
         kin_model.galaxy_model.rot_model = cfg.build_rot_model(z_spec)

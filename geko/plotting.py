@@ -1307,7 +1307,9 @@ def plot_pixel_morph(inf_data, morph_model, out_dir, ID):
 
 	ld = inf_data.posterior['log_delta']
 	draws = ld.stack(sample=('chain', 'draw')).transpose('sample', ...).values
-	maps = np.stack([np.asarray(morph_model.normalized_map(d)) for d in draws[::max(1, len(draws) // 500)]])
+	lg = inf_data.posterior['log_gamma'].values.ravel() if 'log_gamma' in inf_data.posterior else np.zeros(len(draws))
+	step = max(1, len(draws) // 500)
+	maps = np.stack([np.asarray(morph_model.normalized_map(d, g)) for d, g in zip(draws[::step], lg[::step])])
 	m16, m50, m84 = np.percentile(maps, [16, 50, 84], axis=0)
 	d50 = np.median(draws, axis=0)
 	T = np.where(morph_model.support, morph_model.template, 0.0)

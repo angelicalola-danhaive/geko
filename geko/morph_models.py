@@ -161,14 +161,16 @@ class SersicMorphology(MorphologyModel):
 class PixelMorphology(MorphologyModel):
     """Non-parametric morphology: the intrinsic line map, pixel by pixel.
 
-        F = A * w / sum(w),   w = max(T, floor * max T) * exp(delta) * S
+        F = A * w / sum(w),   w = max(T, floor * max T)^gamma * exp(delta) * S
 
     T is a template image (e.g. the direct image in the filter containing the line),
     S a support mask (flux is exactly zero outside it) and delta a smooth
     log-correction, sampled non-centred as delta = sigma_delta * K @ z with
     z ~ N(0, 1) on the support pixels and K a Gaussian smoothing matrix of width
     corr_len (utils.gaussian_kernel_matrix): a GP prior with Var(delta) = sigma_delta^2
-    and correlation exp(-d^2 / 4 corr_len^2).
+    and correlation exp(-d^2 / 4 corr_len^2). gamma sharpens (> 1) or broadens (< 1)
+    the template: ln gamma ~ N(ln gamma_psf, 0.5), where gamma_psf (given the native-pixel
+    psf) is the gamma for which T^gamma convolved with the PSF best matches T.
 
     The map lives on the native grid (geko's grism pixels) in a frame rotated by
     theta_map (deg) from the reference/sky frame, with the same convention as
@@ -192,10 +194,11 @@ class PixelMorphology(MorphologyModel):
 
     _DEFAULT_PARAMETERS = [
         ParameterSpec('amplitude', r'$A$', r'$A$', 'TruncatedNormal'),
+        ParameterSpec('log_gamma', r'$\ln\gamma$', r'$\ln\gamma$', 'Normal', prior_mu=0.0, prior_std=0.5),
     ]
 
     def __init__(self, template, support=None, floor=0.02, sigma_delta=1.0, corr_len=1.0,
-                 theta_map=0.0):
+                 theta_map=0.0, psf=None):
         super().__init__()
         T = np.asarray(template, dtype=float)
         if T.ndim != 2 or T.shape[0] != T.shape[1]:
@@ -221,8 +224,20 @@ class PixelMorphology(MorphologyModel):
         self._rows, self._cols = rows, cols
         self.n_free = len(rows)
         self._K = jnp.asarray(utils.gaussian_kernel_matrix(cols, rows, self.corr_len))
-        self._log_T = jnp.asarray(np.log(np.where(S, T_used, 1.0)))
+        self._log_T = jnp.asarray(np.log(np.where(S, T_used / peak, 1.0)))
         self._S = jnp.asarray(S, dtype=float)
+
+        self.gamma_psf = 1.0
+        if psf is not None:
+            from scipy.signal import fftconvolve
+            from scipy.optimize import minimize_scalar
+            T_n = np.where(S, T_used, 0.0) / T_used[S].sum()
+            P = np.asarray(psf) / np.sum(psf)
+            mismatch = lambda g: np.sum((fftconvolve(np.asarray(self.normalized_map(0.0, np.log(g))), P, mode='same') - T_n) ** 2)
+            self.gamma_psf = float(minimize_scalar(mismatch, bounds=(0.3, 6.0), method='bounded').x)
+        for spec in self.parameters:
+            if spec.name == 'log_gamma':
+                spec.prior_mu = float(np.log(self.gamma_psf))
 
     # --- sampling --------------------------------------------------------------
     def _sample_map(self, params):
@@ -241,9 +256,9 @@ class PixelMorphology(MorphologyModel):
         return self._sample_map(sample_specs(specs))
 
     # --- map ------------------------------------------------------------------
-    def normalized_map(self, log_delta):
+    def normalized_map(self, log_delta, log_gamma=0.0):
         """Map-frame native flux map normalised to unit total flux."""
-        w = jnp.exp(self._log_T + log_delta) * self._S
+        w = jnp.exp(jnp.exp(log_gamma) * self._log_T + log_delta) * self._S
         return w / jnp.sum(w)
 
     def adjust_for_observation(self, morph_params: dict, theta_rot_deg: float,
@@ -259,17 +274,18 @@ class PixelMorphology(MorphologyModel):
         frame when absent), with total flux morph_params['amplitude']."""
         if image_shape != self.n:
             raise ValueError(f"image_shape {image_shape} != template size {self.n}")
-        F = morph_params['amplitude'] * self.normalized_map(morph_params['log_delta'])
+        F = morph_params['amplitude'] * self.normalized_map(morph_params['log_delta'],
+                                                            morph_params.get('log_gamma', 0.0))
         theta_rel = float(morph_params.get('theta_obs', 0.0)) - self.theta_map
         return utils.rotate_upsample_flux_map(F, np.radians(theta_rel), factor)
 
     # --- derived summaries ----------------------------------------------------
-    def derived_summaries(self, log_delta, PA, i, x0_vel, y0_vel, factor):
+    def derived_summaries(self, log_delta, PA, i, x0_vel, y0_vel, factor, log_gamma=0.0):
         """Morphology summaries in the reference frame (see class docstring)."""
         n = self.n
         c = (n - 1) / 2.0
         th = jnp.radians(self.theta_map)
-        F = self.normalized_map(log_delta)
+        F = self.normalized_map(log_delta, log_gamma)
 
         idx = jnp.arange(n, dtype=float)
         Xn, Yn = jnp.meshgrid(idx, idx)
@@ -300,7 +316,7 @@ class PixelMorphology(MorphologyModel):
     def record_derived(self, morph_params, shared_params, image_shape, factor):
         vals = self.derived_summaries(morph_params['log_delta'], shared_params['PA'],
                                       shared_params['i'], shared_params['x0_vel'],
-                                      shared_params['y0_vel'], factor)
+                                      shared_params['y0_vel'], factor, morph_params.get('log_gamma', 0.0))
         for name in self.derived_names:
             numpyro.deterministic(name, vals[name])
         return vals
