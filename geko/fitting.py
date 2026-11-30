@@ -804,7 +804,7 @@ def run_geko_fit_multi(observations_config, output, master_cat, line, parametric
                        num_chains, num_warmup, num_samples, source_id, field, grism_filter='F444W',
                        delta_wave_cutoff=0.02, factor=5, wave_factor=9, model_name='Disk', config=None,
                        flux_scaling=None, manual_psf_name=None, manual_pysersic_file=None, step_size=0.1,
-                       adapt_step_size=True, target_accept_prob=0.8, pysersic_cutout_dir=None):
+                       adapt_step_size=True, target_accept_prob=0.8, pysersic_cutout_dir=None, masks=None):
     """
     Run geko multi-observation fitting for multiple grism observations.
 
@@ -1080,7 +1080,7 @@ def run_geko_fit_multi(observations_config, output, master_cat, line, parametric
 
     run_fit.run_inference_multi(
         observations=observations,
-        masks=None,  # Auto-generate masks
+        masks=masks,  # None: auto-generated (create_mask); 1 per observation: no mask
         num_samples=num_samples,
         num_warmup=num_warmup,
         num_chains=num_chains,
