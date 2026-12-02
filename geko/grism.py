@@ -368,14 +368,9 @@ class Grism:
 		self.fit_opt_fit = list_fit_opt_fit[list_mod_pupil == self.module + self.pupil][0] #module and pupil have to be taken from the grism image that we want to model
 		self.w_opt = list_w_opt[list_mod_pupil == self.module + self.pupil][0]
 
-		# For Module B: flip the sign of b01 coefficient to match the flipped observed data
-		# Module B naturally disperses left (negative b01), but we flip the data and coefficients
-		# to maintain consistent wavelength ordering (small to large wavelengths left to right)
-		if self.module == 'B' and self.pupil == 'R':
-			original_b01 = self.w_opt[6]
-			self.w_opt = self.w_opt.copy()  # Make a copy to avoid modifying the original
-			self.w_opt[6] = -self.w_opt[6]  # Flip b01 coefficient (index 6 in w_opt array)
-			print(f"Module B detected: Flipping dispersion coefficient b01 from {original_b01:.4f} to {self.w_opt[6]:.4f}")
+		# Module B R keeps its native (negative) b01: the model is built in wavelength bins,
+		# so this reproduces the wavelength-ordered module B spectrum, i.e. the galaxy
+		# mirrored along the dispersion axis about the reference pixel.
 
 		self.WRANGE = WRANGE
 		self.f_sens = list_f_sens[list_mod_pupil == self.module + self.pupil][0]

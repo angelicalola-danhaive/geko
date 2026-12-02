@@ -336,14 +336,15 @@ def test_grism_observation_shape_mismatch(grism_instance):
 import jax.numpy as jnp
 
 
-def _gaussian_psf_grism(pupil, sigma_px=1.0, n=45):
+def _gaussian_psf_grism(pupil, sigma_px=1.0, n=45, module='A', PSF=None):
     """Grism with a round Gaussian PSF (sigma in detector px) and model-resolution wave bins."""
     wave = 4.4
     wave_space = np.arange(wave - 0.03, wave + 0.03, 0.00098 / 5)
     yy, xx = np.mgrid[:15, :15] - 7
-    PSF = np.exp(-(xx**2 + yy**2) / (2 * sigma_px**2))
+    if PSF is None:
+        PSF = np.exp(-(xx**2 + yy**2) / (2 * sigma_px**2))
     return Grism(n, im_scale=0.0629/5, icenter=4, jcenter=4, wavelength=wave, wave_space=wave_space,
-                 index_min=0, index_max=wave_space.shape[0], grism_filter='F444W', grism_module='A',
+                 index_min=0, index_max=wave_space.shape[0], grism_filter='F444W', grism_module=module,
                  grism_pupil=pupil, PSF=PSF)
 
 
@@ -431,14 +432,14 @@ def _exact_dispersion_reference(g, F, V, D):
     return np.asarray(out)
 
 
-@pytest.mark.parametrize("pupil", ["R", "C"])
-def test_disperse_matches_exact_3d_reference(pupil):
+@pytest.mark.parametrize("pupil,module", [("R", "A"), ("C", "A"), ("R", "B"), ("C", "B")])
+def test_disperse_matches_exact_3d_reference(pupil, module):
     """Collapse-first disperse() with the stretched PSF reproduces the brute-force 3D
     PSF + exact sub-bin trace model, for a narrow, rotating, off-centre line.
     The galaxy is kept compact: the brute-force model drops light the PSF pushes
     off the (small) model cutout along the dispersion axis, which disperse() keeps
     (that light still lands inside the spectrum)."""
-    g = _gaussian_psf_grism(pupil, sigma_px=1.0)
+    g = _gaussian_psf_grism(pupil, sigma_px=1.0, module=module)
     n = g.im_shape
     yy, xx = np.mgrid[:n, :n] - n // 2
     xx = xx - 1.3; yy = yy + 0.7
@@ -453,6 +454,28 @@ def test_disperse_matches_exact_3d_reference(pupil):
     g.oversampled_PSF = jnp.asarray(psf); g._set_dispersed_psf()
     ref = _exact_dispersion_reference(g, F, V, D)
     assert np.allclose(np.asarray(g.disperse(F, V, D)), ref, atol=1e-10 * ref.max())
+
+
+def test_module_b_mirrors_galaxy_along_dispersion():
+    """Module B R disperses opposite to A. In the wavelength-ordered spectrum this is
+    the galaxy (and PSF) mirrored along x about the reference pixel, dispersed the
+    module A way (b01 > 0). Lopsided galaxy, velocity gradient and PSF."""
+    yy, xx = np.mgrid[:15, :15] - 7
+    psf = np.exp(-((xx - 0.8)**2 / 2.0 + yy**2 / 3.5)) + 0.3 * np.exp(-((xx + 2)**2 + (yy - 1)**2) / 0.8)
+    g_b = _gaussian_psf_grism('R', module='B', PSF=psf)
+    g_m = _gaussian_psf_grism('R', module='B', PSF=psf[:, ::-1])
+    g_m.w_opt = g_m.w_opt.copy(); g_m.w_opt[6] = -g_m.w_opt[6]
+    g_m.load_poly_factors(*g_m.w_opt); g_m.load_poly_coefficients(); g_m.get_trace(); g_m.set_wave_array()
+    assert g_b.dispersion_slope < 0 < g_m.dispersion_slope
+    y, x = (np.mgrid[:45, :45] - 22) / 5.0
+    F = np.exp(-((x - 0.3)**2 + y**2) / 2) + 0.8 * np.exp(-((x - 1.8)**2 + (y - 1.2)**2) / 0.3)
+    V = 150 * np.tanh(0.7 * (x + y))
+    D = 60 * np.ones_like(F)
+    out = np.asarray(g_b.disperse(F, V, D))
+    mirrored = np.asarray(g_m.disperse(F[:, ::-1], V[:, ::-1], D[:, ::-1]))
+    # agree up to the detector-x terms of the trace, which the b01 flip alone does not mirror
+    assert np.abs(out - mirrored).max() < 1e-2 * out.max()
+    assert np.abs(out - np.asarray(g_m.disperse(F, V, D))).max() > 0.3 * out.max()
 
 
 def test_spatial_fftconvolve_matches_jax_fftconvolve():

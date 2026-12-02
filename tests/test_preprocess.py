@@ -49,3 +49,29 @@ def test_prep_grism(mock_grism_spectrum):
     blocks = wave_space_model_crop.reshape(int(wave_space_model_crop.shape[0]/wave_factor), wave_factor)
     wave_space_model_crop_resampled = np.sum(blocks, axis=1) / wave_factor
     assert np.isclose(wave_space_model_crop_resampled, mock_wave_space[index_min:index_max+1], atol=1e-6).all(), "The cropped wave space should match the expected values"
+
+
+@pytest.mark.parametrize("pupil", ["R", "C"])
+def test_preprocess_data_does_not_flip_module_b(tmp_path, pupil, monkeypatch):
+    """Spectra arrive in increasing wavelength for both modules: a module B file is
+    read exactly like the same data labelled module A (no wavelength flip)."""
+    from astropy.io import fits
+    import geko.preprocess as pp
+    # FITS arrays are big-endian, which recent JAX rejects; cast only inside the test
+    prep = pp.prep_grism
+    monkeypatch.setattr(pp, 'prep_grism', lambda s, e, *a, **k: prep(np.asarray(s, float), np.asarray(e, float), *a, **k))
+    preprocess_data = pp.preprocess_data
+    rng = np.random.default_rng(1)
+    spec = rng.random((31, 301)); spec[14, 170] = 50.0          # off-centre line
+    outs = {}
+    for module in 'AB':
+        hdr = fits.Header({'WAVE_1': 3.85, 'D_WAVE': 0.001})
+        obsinfo = fits.BinTableHDU.from_columns([fits.Column(name='module', format='1A', array=np.array([module])),
+                                                 fits.Column(name='pupil', format='1A', array=np.array([pupil]))], name='OBSINFO')
+        path = tmp_path / f'spec_{module}.fits'
+        fits.HDUList([fits.PrimaryHDU(header=fits.Header({'RA0': 0.0, 'DEC0': 0.0})),
+                      fits.ImageHDU(spec, header=hdr, name='SPEC2D'), fits.ImageHDU(np.ones_like(spec), name='WHT2D'),
+                      fits.ImageHDU(np.zeros((1, 1))), fits.ImageHDU(np.zeros((1, 1))), obsinfo]).writeto(path)
+        outs[module] = preprocess_data(str(path), 4.0, field='manual')
+    assert outs['A'][0] == 'A' and outs['B'][0] == 'B'
+    assert np.array_equal(np.asarray(outs['A'][2]), np.asarray(outs['B'][2]))

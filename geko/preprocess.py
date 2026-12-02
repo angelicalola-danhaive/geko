@@ -186,16 +186,9 @@ def preprocess_data(grism_spectrum_path,wavelength, delta_wave_cutoff = 0.02, fi
     #mask bad pixels in obs/error map
     obs_error = jnp.where(jnp.isnan(obs_map)| jnp.isnan(obs_error) | jnp.isinf(obs_error), 1e10, obs_error)
 
-    module = 'A'
-    if module_A == 0:
-        module = 'B'
-        if pupil == 'R':
-            # Module B R grism: wavelength direction (x) is reversed (b01_BR < 0).
-            # Flip the wavelength axis so it matches the forward wave_space ordering.
-            # The Grism class also negates b01 for module B R to stay consistent.
-            print('Flipping wavelength axis! (Mod B, R grism)')
-            obs_error = jnp.flip(obs_error, axis = 1)
-            obs_map = jnp.flip(obs_map, axis = 1)
+    # 2D spectra must already run in increasing wavelength (as delivered for FRESCO,
+    # SAPPHIRES and ALT, both modules); the Grism forward model handles module B.
+    module = 'A' if module_A else 'B'
 
 
     return module, pupil, jnp.array(obs_map), jnp.array(obs_error),  wave_space, d_wave, index_min, index_max, wavelength
