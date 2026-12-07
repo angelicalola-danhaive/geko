@@ -569,7 +569,11 @@ def _build_morph_model(cfg, source_id, observations_config, grism_dir, shape, ps
     template = pre.image_template_on_grid(
         pm['template_path'].format(ID=source_id), ref_ra, ref_dec, shape, theta_map,
         smooth_sigma_px=float(pm.get('smooth_sigma_px', 0.0)))
-    support = pre.template_support(template, nsigma=float(pm.get('support_nsigma', 2.0)),
+    # support_path: detect the support on another image (e.g. the raw image when the template is deconvolved)
+    support_src = template if 'support_path' not in pm else pre.image_template_on_grid(
+        pm['support_path'].format(ID=source_id), ref_ra, ref_dec, shape, theta_map,
+        smooth_sigma_px=float(pm.get('smooth_sigma_px', 0.0)))
+    support = pre.template_support(support_src, nsigma=float(pm.get('support_nsigma', 2.0)),
                                    dilate=int(pm.get('support_dilate', 2)))
     if psf is not None:
         k = psf.shape[0] // factor * factor
