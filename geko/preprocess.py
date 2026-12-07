@@ -58,59 +58,20 @@ try:
 except TypeError:
 	c_m = 299792458.0*1e-9  # Speed of light in m/s * 1e-9
 
-def contiuum_subtraction(grism_spectrum_data, min, max):
+def contiuum_subtraction(grism_spectrum_data, min, max, line_min, line_max, grism_spectrum_error):
     '''
-        Subtract the continuum from the EL map
+        Subtract the continuum with a running median along each row, masking the line window [line_min, line_max) and, in a second pass, pixels with S/N > 3
     '''
-    grism_spectrum_data = grism_spectrum_data[:,min:max] #NOT cont sub
-
-    grism_spectrum_data = jnp.where(jnp.isnan(grism_spectrum_data), 0.0, jnp.array(grism_spectrum_data))
-    
-    # plt.imshow(grism_spectrum_data, origin='lower')
-    # plt.title('EL map before continuum subtraction')
-    # plt.colorbar()
-    # plt.show()
-
-    #do the cont subtraction
-    L_box, L_mask = 25, 9
-    mf_footprint = np.ones((1, L_box * 2 + 1))
-    mf_footprint[:, L_box-L_mask:L_box+L_mask+1] = 0
-    # last_index = grism_spectrum_data.shape[1] - 1
-    # grism_spectrum_data[:,0:50] = jnp.nan 
-    # grism_spectrum_data[:,last_index-50:last_index] = jnp.nan
-    # print(grism_spectrum_data[0:2,12], grism_spectrum_data[0:2,-12])
-    # tmp_grism_img_median = ndimage.generic_filter(grism_spectrum_data, np.nanmedian, footprint=mf_footprint, mode='reflect')
-    tmp_grism_img_median = ndimage.median_filter(grism_spectrum_data,footprint=mf_footprint, mode='reflect')
-
-
-    grism_spectrum_data = grism_spectrum_data - tmp_grism_img_median  # emission line map
-
-    #second round of filtering but masking bright regions
-
-    # mask_seg, cat = utils.find_central_object(grism_spectrum_data[:,140:160], 0.5)
-    # mask = mask_seg.data
-
-    # grism_spectrum_data_crop = grism_spectrum_data[:,140:160]
-    # grism_spectrum_data_crop= grism_spectrum_data_crop.at[jnp.where(mask == 1)].set(jnp.nan)
-    # grism_spectrum_data_masked = grism_spectrum_data
-    # grism_spectrum_data_masked= grism_spectrum_data_masked.at[:,140:160].set(grism_spectrum_data_crop)
-    # plt.imshow(mask, origin='lower')
-    # plt.title('mask')
-    # plt.colorbar()
-    # plt.show()
-    # L_box, L_mask = 10, 12
-    # mf_footprint = np.ones((1, L_box * 2 + 1))
-    # tmp_grism_img_median = ndimage.generic_filter(grism_spectrum_data_masked, np.nanmedian, footprint=mf_footprint, mode='reflect')
-    # grism_spectrum_data = grism_spectrum_data - tmp_grism_img_median  # emission line map
-    # plt.imshow(grism_spectrum_data, origin='lower')
-    # plt.title('EL map after continuum subtraction')
-    # plt.colorbar()
-    # plt.show()
+    data = np.asarray(grism_spectrum_data[:, min:max], dtype=float)
+    error = np.asarray(grism_spectrum_error[:, min:max], dtype=float)**-0.5
+    masked = data.copy()
+    masked[:, line_min:line_max] = np.nan
+    continuum = ndimage.generic_filter(masked, np.nanmedian, size=(1, 101), mode='reflect')
+    masked[data - continuum > 3*error] = np.nan
+    continuum = ndimage.generic_filter(masked, np.nanmedian, size=(1, 101), mode='reflect')
 
     print("Cont sub done")
-
-
-    return grism_spectrum_data
+    return jnp.array(np.nan_to_num(data - continuum))
 
 def prep_grism(grism_spectrum,grism_spectrum_error, wavelength, delta_wave_cutoff = 0.02, wave_first = 3.5, d_wave = 0.001):
     '''
@@ -132,9 +93,10 @@ def prep_grism(grism_spectrum,grism_spectrum_error, wavelength, delta_wave_cutof
     crop_size = 150
     if index_min - crop_size < 0:
         crop_size = index_min
-    grism_spectrum_data = contiuum_subtraction(jnp.array(grism_spectrum), index_wave - crop_size, index_wave + crop_size)
+    start = index_wave - crop_size
+    grism_spectrum_data = contiuum_subtraction(grism_spectrum, start, index_wave + crop_size, index_min - start, index_max - start + 1, grism_spectrum_error)
     #cut EL map by using those wavelengths => saved as obs_map which is an input for Fit_Numpyro class
-    obs_map = grism_spectrum_data[:,index_min-(index_wave -crop_size):index_max-(index_wave -crop_size)+1]
+    obs_map = grism_spectrum_data[:,index_min - start:index_max - start + 1]
 
     obs_error = jnp.power(jnp.array(grism_spectrum_error[:,index_min:index_max+1]), - 0.5)
         
