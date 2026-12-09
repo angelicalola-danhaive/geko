@@ -117,8 +117,7 @@ def test_derived_summaries_recover_sersic():
 	"""Centroid, PA_morph and disk-plane r_eff of a Sersic template (kinematic geometry
 	consistent with the Sersic: PA_kin = PA_morph, i from its axis ratio)."""
 	pm = _pixel_model()
-	d = pm.derived_summaries(jnp.zeros((N, N)), SKY['PA_morph'], INC,
-	                         SKY['xc_morph'], SKY['yc_morph'], F)
+	d = pm.derived_summaries(jnp.zeros((N, N)), SKY['PA_morph'], INC, F)
 	assert abs(float(d['xc_morph']) - SKY['xc_morph']) < 0.05
 	assert abs(float(d['yc_morph']) - SKY['yc_morph']) < 0.05
 	dPA = (float(d['PA_morph']) - SKY['PA_morph'] + 90) % 180 - 90

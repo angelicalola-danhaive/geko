@@ -185,9 +185,10 @@ class PixelMorphology(MorphologyModel):
     Derived summaries (numpyro deterministic sites, reference frame):
     xc_morph, yc_morph (flux-weighted centroid), PA_morph (major axis from second
     moments, geko PA convention), r_eff and r_90 (semi-major axes of the elliptical
-    apertures enclosing 50% / 90% of the flux, centred on the kinematic centre with
+    apertures enclosing 50% / 90% of the flux, centred on the flux centroid with
     the kinematic PA and the axis ratio q(i, q0=0.2) of the Sersic model, so r_eff
-    is defined as the Sersic r_eff).
+    is defined as the Sersic r_eff; the centroid is far better determined than the
+    kinematic centre, whose offsets would inflate r_eff).
     """
 
     derived_names = ['r_eff', 'r_90', 'xc_morph', 'yc_morph', 'PA_morph']
@@ -280,7 +281,7 @@ class PixelMorphology(MorphologyModel):
         return utils.rotate_upsample_flux_map(F, np.radians(theta_rel), factor)
 
     # --- derived summaries ----------------------------------------------------
-    def derived_summaries(self, log_delta, PA, i, x0_vel, y0_vel, factor, log_gamma=0.0):
+    def derived_summaries(self, log_delta, PA, i, factor, log_gamma=0.0):
         """Morphology summaries in the reference frame (see class docstring)."""
         n = self.n
         c = (n - 1) / 2.0
@@ -301,9 +302,8 @@ class PixelMorphology(MorphologyModel):
 
         # disk-plane radii on the subpixel grid of the map frame
         F_high = utils.rotate_upsample_flux_map(F, 0.0, factor)
-        x0_m, y0_m = utils.rotate_coords(x0_vel, y0_vel, c, c, th)
-        Xs = utils.subpixel_grid(n, factor, x0_m)
-        Ys = utils.subpixel_grid(n, factor, y0_m)
+        Xs = utils.subpixel_grid(n, factor, xc_m)
+        Ys = utils.subpixel_grid(n, factor, yc_m)
         X, Y = jnp.meshgrid(Xs, Ys)
         # same apertures as the Sersic r_eff: axis ratio of an inclined disk with
         # intrinsic thickness q0 = 0.2 (SersicMorphology.generate_flux_map)
@@ -315,8 +315,7 @@ class PixelMorphology(MorphologyModel):
 
     def record_derived(self, morph_params, shared_params, image_shape, factor):
         vals = self.derived_summaries(morph_params['log_delta'], shared_params['PA'],
-                                      shared_params['i'], shared_params['x0_vel'],
-                                      shared_params['y0_vel'], factor, morph_params.get('log_gamma', 0.0))
+                                      shared_params['i'], factor, morph_params.get('log_gamma', 0.0))
         for name in self.derived_names:
             numpyro.deterministic(name, vals[name])
         return vals
