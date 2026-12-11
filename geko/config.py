@@ -110,7 +110,9 @@ class FitConfiguration:
     flux_scaling: FluxScalingConfig = None
     # PixelMorphology settings (morphology_model='Pixel'): template_path (direct
     # image with WCS, covering the model grid; may contain {ID}), smooth_sigma_px,
-    # floor, sigma_delta, corr_len, support_nsigma, support_dilate, theta_map
+    # floor, sigma_delta, corr_len, support_nsigma, support_dilate, theta_map.
+    # A deconvolved template (examples/starred_deconv.py) carries the raw image as
+    # extension RAW, on which the support is then detected; use floor ~0.005 with it.
     pixel_morph: dict = field(default_factory=dict)
 
     def build_rot_model(self, z_spec=None):

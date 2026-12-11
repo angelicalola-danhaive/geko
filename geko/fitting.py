@@ -319,7 +319,7 @@ class Fit_Numpyro():
         self.rng_key = random.PRNGKey(100)
 
         # Run MCMC (observations and masks are captured in the closure)
-        self.mcmc.run(self.rng_key)
+        self.mcmc.run(self.rng_key, extra_fields=("potential_energy",))
 
         print('\nMCMC complete!')
         self.mcmc.print_summary()
@@ -566,13 +566,14 @@ def _build_morph_model(cfg, source_id, observations_config, grism_dir, shape, ps
         raise ValueError("morphology_model='Pixel' needs config.pixel_morph['template_path']")
     ref_ra, ref_dec = pre.read_grism_reference_radec(grism_dir + observations_config[0]['grism_file'])
     theta_map = float(pm.get('theta_map', observations_config[0]['theta_rot']))
-    template = pre.image_template_on_grid(
-        pm['template_path'].format(ID=source_id), ref_ra, ref_dec, shape, theta_map,
-        smooth_sigma_px=float(pm.get('smooth_sigma_px', 0.0)))
-    # support_path: detect the support on another image (e.g. the raw image when the template is deconvolved)
-    support_src = template if 'support_path' not in pm else pre.image_template_on_grid(
-        pm['support_path'].format(ID=source_id), ref_ra, ref_dec, shape, theta_map,
-        smooth_sigma_px=float(pm.get('smooth_sigma_px', 0.0)))
+    path = pm['template_path'].format(ID=source_id)
+    template = pre.image_template_on_grid(path, ref_ra, ref_dec, shape, theta_map,
+                                          smooth_sigma_px=float(pm.get('smooth_sigma_px', 0.0)))
+    # a deconvolved template carries the raw image as extension RAW: the support is detected on that
+    with fits.open(path) as hdul:
+        has_raw = 'RAW' in hdul
+    support_src = template if not has_raw else pre.image_template_on_grid(
+        path, ref_ra, ref_dec, shape, theta_map, smooth_sigma_px=float(pm.get('smooth_sigma_px', 0.0)), ext='RAW')
     support = pre.template_support(support_src, nsigma=float(pm.get('support_nsigma', 2.0)),
                                    dilate=int(pm.get('support_dilate', 2)))
     if psf is not None:
