@@ -111,6 +111,12 @@ class FitConfiguration:
     geom_prior_overrides: dict = field(default_factory=dict)
     fixed_params: dict = field(default_factory=dict)
     flux_scaling: FluxScalingConfig = None
+    # PixelMorphology settings (morphology_model='Pixel'): template_path (direct
+    # image with WCS, covering the model grid; may contain {ID}), smooth_sigma_px,
+    # floor, sigma_delta, corr_len, support_nsigma, support_dilate, theta_map.
+    # A deconvolved template (examples/starred_deconv.py) carries the raw image as
+    # extension RAW, on which the support is then detected; use floor ~0.005 with it.
+    pixel_morph: dict = field(default_factory=dict)
 
     def build_rot_model(self, z_spec=None):
         """Build a CompositeRotationCurve from rotation_components.
@@ -168,6 +174,8 @@ class FitConfiguration:
             print(f"  geom_prior_overrides:  {self.geom_prior_overrides}")
         if self.fixed_params:
             print(f"  fixed_params:          {self.fixed_params}")
+        if self.pixel_morph:
+            print(f"  pixel_morph:           {self.pixel_morph}")
         if self.flux_scaling is not None:
             print(f"  flux_scaling:          mode={self.flux_scaling.mode}, "
                   f"sigma_reg={self.flux_scaling.sigma_reg}, "
@@ -190,6 +198,7 @@ class FitConfiguration:
             'geom_prior_overrides': self.geom_prior_overrides,
             'fixed_params': self.fixed_params,
             'flux_scaling': asdict(self.flux_scaling) if self.flux_scaling is not None else None,
+            'pixel_morph': self.pixel_morph,
             'mcmc': asdict(self.mcmc),
             '_metadata': {
                 'geko_version': '2.0.0',
@@ -227,6 +236,7 @@ class FitConfiguration:
             geom_prior_overrides=d.get('geom_prior_overrides', {}),
             fixed_params=d.get('fixed_params', {}),
             flux_scaling=fs,
+            pixel_morph=d.get('pixel_morph', {}) or {},
         )
         if mcmc_dict:
             cfg.mcmc = MCMCSettings(**mcmc_dict)

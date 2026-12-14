@@ -8,7 +8,9 @@
 __all__ = ['oversample', 'resample', 'scale_distribution', 'find_best_sample', 'compute_gal_props',
            'load_psf', 'compute_inclination', 'compute_axis_ratio', 'add_v_re', 'sersic_profile',
            'compute_adaptive_sersic_profile', 'flux_to_Ie', 'Ie_to_flux', 'rotate_coords',
-           'rotate_and_upsample_scale', 'resample_psf_centered', 'read_psf_pixel_scale']
+           'rotate_and_upsample_scale', 'resample_psf_centered', 'read_psf_pixel_scale',
+           'rotate_upsample_flux_map', 'elliptical_radius', 'half_light_radius',
+           'gaussian_kernel_matrix']
            
 # geko imports
 
@@ -1387,3 +1389,67 @@ def int_flux_to_flux_density(int_flux, lambda_micron, delta_lambda_microm):
     flux_density = fnu_to_mjy(total_disp_flux)  # Convert to mJy
 
     return flux_density
+
+# --- Pixel (non-parametric) morphology helpers ------------------------------------
+
+def rotate_upsample_flux_map(flux_native, theta_rad, factor):
+    """Native flux map -> model (sub)pixel grid, rotated clockwise by theta_rad.
+
+    The native map holds the flux of each native pixel (pixel i centred at i). The
+    output frame is related to the map frame by rotate_coords(theta) about the
+    image centre (the convention used for centroids in adjust_for_observation),
+    so each output subpixel takes the map value at its inversely rotated centre.
+    The surface is the bilinear interpolant of the native values (a tent basis that
+    integrates to one native pixel each, so the total flux is conserved up to the
+    half-pixel border; zero outside the map), evaluated at the subpixel centres and
+    multiplied by the subpixel area 1/factor**2.
+
+    Returns an (N*factor, N*factor) array of flux per subpixel.
+    """
+    n = flux_native.shape[0]
+    center = (n - 1) / 2.0
+    sub = (jnp.arange(n * factor) + 0.5) / factor - 0.5      # native-pixel coordinates
+    X, Y = jnp.meshgrid(sub, sub)                            # X = column (x), Y = row (y)
+    Xs, Ys = rotate_coords(X, Y, center, center, -theta_rad)
+    out = jax.scipy.ndimage.map_coordinates(flux_native, [Ys, Xs], order=1,
+                                            mode='constant', cval=0.0)
+    return out / factor**2
+
+
+def elliptical_radius(X, Y, PA, q):
+    """Semi-major-axis radius of elliptical apertures with axis ratio q, major axis
+    at position angle PA (degrees, geko convention as in velocity_field: the major
+    axis is the y_rot direction). X, Y relative to the aperture centre."""
+    PA_rad = PA * jnp.pi / 180.0
+    x_rot = X * jnp.cos(PA_rad) - Y * jnp.sin(PA_rad)
+    y_rot = X * jnp.sin(PA_rad) + Y * jnp.cos(PA_rad)
+    return jnp.sqrt(x_rot**2 / q**2 + y_rot**2)
+
+
+def half_light_radius(flux, radius, frac=0.5):
+    """Radius enclosing `frac` of the flux, from per-pixel fluxes and radii
+    (linear interpolation of the cumulative curve)."""
+    r = radius.ravel()
+    order = jnp.argsort(r)
+    r_sorted = r[order]
+    cum = jnp.cumsum(flux.ravel()[order])
+    return jnp.interp(frac * cum[-1], cum, r_sorted)
+
+
+def gaussian_kernel_matrix(xs, ys, corr_len):
+    """Smoothing matrix K for a non-centred GP on a set of pixels.
+
+    K_ij = exp(-d_ij^2 / (2 corr_len^2)), each row normalised to unit L2 norm, so
+    delta = sigma * K @ z with z ~ N(0, 1) has Var(delta_i) = sigma^2 for every pixel
+    (including those at the edge of the set) and, away from edges,
+    Corr(delta_i, delta_k) = exp(-d_ik^2 / (4 corr_len^2)). corr_len <= 0 gives the
+    identity (independent pixels).
+    """
+    xs = np.asarray(xs, float)
+    ys = np.asarray(ys, float)
+    if corr_len <= 0:
+        return np.eye(len(xs))
+    d2 = (xs[:, None] - xs[None, :])**2 + (ys[:, None] - ys[None, :])**2
+    K = np.exp(-d2 / (2.0 * corr_len**2))
+    K /= np.sqrt((K**2).sum(axis=1, keepdims=True))
+    return K
