@@ -45,7 +45,8 @@ class MCMCSettings:
         default -- all chains start at essentially the same point), 'uniform'
         (each chain drawn independently from Uniform(-2, 2) in unconstrained
         space, i.e. roughly +-2 sigma for Normal priors and 12-88% of the range
-        for bounded priors), or 'sample' (each chain drawn from the prior).
+        for bounded priors), 'sample' (each chain drawn from the prior), or
+        'uniform_template' (as 'uniform', but the Pixel map starts at the template).
         Use 'uniform' with >= 4 chains to diagnose multimodality.
     """
 

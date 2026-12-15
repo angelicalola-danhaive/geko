@@ -14,6 +14,7 @@ import re
 
 import jax
 import jax.numpy as jnp
+from functools import partial
 import numpy as np
 
 
@@ -53,10 +54,20 @@ from astropy.cosmology import Planck18 as cosmo
 # setup.configure_plots()
 
 
+def init_to_template(site=None):
+    """Pixel map nuisance pix_z at 0 (map = template^gamma); every other site as init_to_uniform(radius=2)."""
+    if site is None:
+        return partial(init_to_template)
+    if site['name'] == 'pix_z':
+        return jnp.zeros(site['fn'].shape())
+    return init_to_uniform(site, radius=2)
+
+
 _INIT_STRATEGIES = {
     'median': lambda: init_to_median(num_samples=2000),
     'uniform': lambda: init_to_uniform(radius=2),
     'sample': lambda: init_to_sample(),
+    'uniform_template': lambda: partial(init_to_template),
 }
 
 
@@ -139,7 +150,7 @@ class Fit_Numpyro():
         init_vals : dict, optional
             Initial parameter values (default: None)
         mask : jax.numpy.ndarray, optional
-            Custom mask to use (default: None, will create mask using photutils segmentation)
+            Custom mask to use (default: None, no mask; create_mask() builds a photutils segmentation mask)
 
         Notes
         -----
@@ -192,15 +203,9 @@ class Fit_Numpyro():
                          chain_method=mcmc_config.chain_method)
         self.rng_key = random.PRNGKey(100)
 
-        # Use provided mask if given, otherwise create one using photutils segmentation
-        if mask is None:
-            new_mask = self.create_mask()
-            print('Using photutils segmentation mask')
-        else:
-            new_mask = mask
-            print('Using provided custom mask')
+        print('Using provided custom mask' if mask is not None else 'No mask')
 
-        self.mcmc.run(self.rng_key, grism_object = self.grism_object, obs_map = self.obs_map, obs_error = self.obs_error, mask =new_mask) #, extra_fields=("potential_energy", "accept_prob"))
+        self.mcmc.run(self.rng_key, grism_object = self.grism_object, obs_map = self.obs_map, obs_error = self.obs_error, mask =mask) #, extra_fields=("potential_energy", "accept_prob"))
 
         print('done')
 
@@ -217,7 +222,7 @@ class Fit_Numpyro():
         observations : list of GrismObservation
             List of observations to fit jointly
         masks : list of jax.numpy.ndarray, optional
-            Source masks for each observation (default: None, will auto-generate)
+            Source masks for each observation (default: None, no mask)
             If provided, must be same length as observations
         num_samples : int, optional
             Number of MCMC samples (default: from config or 1000)
@@ -237,7 +242,6 @@ class Fit_Numpyro():
         Notes
         -----
         Results are stored in self.mcmc and printed to console.
-        If masks not provided, they will be auto-generated for each observation.
         """
         from .grism import GrismObservation
 
@@ -264,22 +268,6 @@ class Fit_Numpyro():
             num_chains = mcmc_config.num_chains
         if mcmc_config.step_size is not None:
             step_size = mcmc_config.step_size
-
-        # Auto-generate masks if not provided
-        if masks is None:
-            print("\nAuto-generating masks for each observation...")
-            masks = []
-            for obs in observations:
-                # Temporarily set obs_map/obs_error to generate mask
-                old_obs_map = self.obs_map
-                old_obs_error = self.obs_error
-                self.obs_map = obs.obs_map
-                self.obs_error = obs.obs_error
-                mask = self.create_mask()
-                masks.append(mask)
-                # Restore
-                self.obs_map = old_obs_map
-                self.obs_error = old_obs_error
 
         # Check parametric mode
         if not self.parametric:
@@ -1085,7 +1073,7 @@ def run_geko_fit_multi(observations_config, output, master_cat, line, parametric
 
     run_fit.run_inference_multi(
         observations=observations,
-        masks=masks,  # None: auto-generated (create_mask); 1 per observation: no mask
+        masks=masks,  # None: no mask
         num_samples=num_samples,
         num_warmup=num_warmup,
         num_chains=num_chains,
